@@ -1,0 +1,4 @@
+/home/adi/Documents/Open-CV/CMakeFiles/app.dir
+/home/adi/Documents/Open-CV/CMakeFiles/aruco_align.dir
+/home/adi/Documents/Open-CV/CMakeFiles/edit_cache.dir
+/home/adi/Documents/Open-CV/CMakeFiles/rebuild_cache.dir

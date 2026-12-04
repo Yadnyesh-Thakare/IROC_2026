@@ -1,0 +1,8 @@
+[
+{
+  "directory": "/home/adi/Open CV C++/build",
+  "command": "/usr/bin/c++  -isystem /usr/include/opencv4 -g -o CMakeFiles/app.dir/droneAlignmentORB.cpp.o -c \"/home/adi/Open CV C++/droneAlignmentORB.cpp\"",
+  "file": "/home/adi/Open CV C++/droneAlignmentORB.cpp",
+  "output": "CMakeFiles/app.dir/droneAlignmentORB.cpp.o"
+}
+]

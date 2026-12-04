@@ -1,0 +1,798 @@
+================================================================================
+  ARUCO DRONE ALIGNMENT ALGORITHM – COMPLETE DOCUMENTATION
+  File: droneAlignmentAruco.cpp
+  Author: Adi
+  Date: March 2026
+================================================================================
+
+TABLE OF CONTENTS
+─────────────────
+  PART 1: SYSTEM OVERVIEW
+  PART 2: LINE-BY-LINE ALGORITHM EXPLANATION
+  PART 3: PID CONTROLLER – HOW IT WORKS
+  PART 4: STEP-BY-STEP PID TUNING TUTORIAL
+  PART 5: DEBUGGING GUIDE & COMMON ISSUES
+  PART 6: DEPLOYMENT WORKFLOW (RPi + Pixhawk)
+
+
+================================================================================
+PART 1: SYSTEM OVERVIEW
+================================================================================
+
+WHAT THIS CODE DOES:
+  A drone looks straight down with a camera. On the ground there is a
+  printed ArUco marker (a black-and-white square pattern). The code:
+    1. Detects the marker in each camera frame
+    2. Records its position when you press SPACE (= "reference snapshot")
+    3. Every subsequent frame, computes how far the marker has drifted
+       from that reference in X, Y, Z (altitude), and Yaw (rotation)
+    4. Feeds the error into a PID controller that outputs velocity commands
+    5. Writes the velocities to shared memory so a MAVLink process can
+       send them to the Pixhawk flight controller
+
+WHY ARUCO INSTEAD OF ORB:
+  ┌────────────────────┬──────────────────┬──────────────────┐
+  │ Metric             │ ORB Approach     │ ArUco Approach   │
+  ├────────────────────┼──────────────────┼──────────────────┤
+  │ CPU per frame      │ ~25-40ms (RPi4)  │ ~5-8ms (RPi4)   │
+  │ Needs ref image    │ Yes              │ No               │
+  │ Feature matching   │ BFMatcher+RANSAC │ None needed      │
+  │ Rotation robust    │ Moderate         │ Excellent        │
+  │ Works featureless  │ No               │ Yes (marker)     │
+  └────────────────────┴──────────────────┴──────────────────┘
+
+DATA FLOW:
+  Camera Frame
+       │
+       ▼
+  Convert to Grayscale
+       │
+       ▼
+  cv::aruco::detectMarkers()  ── finds marker corners
+       │
+       ▼
+  Compute: center, area, yaw from corners
+       │
+       ▼
+  Compare to reference snapshot → errorX, errorY, errorZ, errorYaw
+       │
+       ▼
+  PID Controller (4 independent PIDs)
+       │
+       ▼
+  VelocityCmd {vx, vy, vz, vyaw}
+       │
+       ▼
+  POSIX Shared Memory → MAVLink process → Pixhawk
+
+
+================================================================================
+PART 2: LINE-BY-LINE ALGORITHM EXPLANATION
+================================================================================
+
+─── LINES 1-34: INCLUDES & HEADERS ─────────────────────────────────────────────
+
+  Line 22: #include <opencv2/opencv.hpp>
+    → Core OpenCV: Mat, VideoCapture, drawing, image processing
+
+  Line 23: #include <opencv2/aruco.hpp>
+    → ArUco module: marker detection, dictionary, detector parameters
+
+  Lines 24-28: Standard C++ headers
+    → iostream (console), cmath (fabs, atan2), cstring (memcpy),
+      string (CLI parsing), chrono (timing/dt)
+
+  Lines 30-34: POSIX shared memory headers
+    → sys/mman.h: mmap, munmap, shm_open
+    → fcntl.h: O_CREAT, O_RDWR flags
+    → unistd.h: ftruncate, close
+
+
+─── LINES 39-47: SHARED MEMORY STRUCTURE ───────────────────────────────────────
+
+  struct VelocityCmd:
+    vx     → body-frame forward/back velocity (m/s)
+    vy     → body-frame left/right velocity (m/s)
+    vz     → up/down velocity (m/s)
+    vyaw   → yaw rotation rate (rad/s)
+    valid  → 1 = fresh data, 0 = stale (MAVLink process checks this)
+
+  SHM_NAME = "/drone_velocity_shm"
+    → This creates a file at /dev/shm/drone_velocity_shm
+    → Any process on the same machine can open it and read velocities
+    → Zero-copy: no serialization, no sockets, just raw memory
+
+
+─── LINES 52-119: PID CONTROLLER CLASS ─────────────────────────────────────────
+
+  This is a generic, reusable PID controller. We create 4 instances
+  (one per axis: X, Y, Z, Yaw).
+
+  Constructor (line 62-66):
+    Parameters: Kp, Ki, Kd, deadZone, outMin, outMax, integralMax
+    → Kp: proportional gain (how aggressively to react to current error)
+    → Ki: integral gain (how much to accumulate past errors)
+    → Kd: derivative gain (how much to react to rate of change)
+    → deadZone: if |error| < this, output zero (prevents jitter)
+    → outMin/outMax: clamp output velocity (safety limit)
+    → integralMax: cap on integral accumulator (anti-windup)
+
+  compute() method (line 69-104):
+    Called ONCE PER FRAME. Takes current error + dt (seconds since last frame).
+
+    Step 1 (line 71-76): DEAD ZONE CHECK
+      if |error| < deadZone:
+        → Reset integral to 0 (prevent integral creep)
+        → Return 0 velocity
+        → This prevents the drone from making tiny, jittery corrections
+          when it's already close enough to the target
+
+    Step 2 (line 79): P TERM
+      lastP = Kp × error
+      → Instantaneous, proportional reaction
+      → Bigger error → bigger correction
+      → This alone would work but can cause steady-state error
+        (the drone stops slightly off-center because opposing forces balance)
+
+    Step 3 (line 82-87): I TERM (Integral)
+      integral += 0.5 × (error + prevError) × dt    ← trapezoidal rule
+      integral = clamp(integral, -integralMax, +integralMax)  ← anti-windup
+      lastI = Ki × integral
+      → Accumulates past error over time
+      → Eliminates steady-state offset (the P term alone can't fix)
+      → Anti-windup prevents the integral from growing unbounded
+        (which would cause massive overshoot when the drone finally moves)
+      → Trapezoidal integration is more accurate than simple rectangular:
+        it averages current and previous error, giving a better area estimate
+
+    Step 4 (line 90-96): D TERM (Derivative)
+      rawD = (error - prevError) / dt
+      filteredD = 0.3 × rawD + 0.7 × filteredD     ← low-pass filter
+      lastD = Kd × filteredD
+      → Reacts to HOW FAST the error is changing
+      → If error is decreasing quickly, D term slows down the correction
+        (prevents overshoot / oscillation)
+      → Low-pass filter (α = 0.3) smooths out sensor noise
+        Without filter: derivative amplifies noise → jerky movement
+        With filter: smooth, predictable damping
+      → Only computed after first frame (initialized_ flag)
+
+    Step 5 (line 101-103): SUM + SATURATE
+      output = P + I + D
+      output = clamp(output, outMin, outMax)
+      → Final velocity is the sum of all three terms
+      → Hard-limited to safe velocity range
+
+  reset() method (line 106-112):
+    → Zeroes all internal state (integral, prev error, filter)
+    → Called when taking a new snapshot to prevent carryover
+
+
+─── LINES 124-315: ARUCO ALIGNER CLASS ─────────────────────────────────────────
+
+  AlignmentResult struct (line 127-136):
+    errorX    → pixel displacement in X (positive = marker is RIGHT of ref)
+    errorY    → pixel displacement in Y (positive = marker is BELOW ref)
+    errorZ    → area ratio (>1 = marker appears larger = drone is closer)
+    errorYaw  → angle difference in degrees (positive = CW rotation)
+    confidence → 1.0 if marker found, 0.0 if not (ArUco is binary)
+    detected  → boolean: was the marker found this frame?
+    markerCenter → pixel coordinates of marker center
+    markerArea   → pixel area of marker (from contourArea)
+
+  Constructor (line 139-155):
+    Sets up ArUco detection pipeline:
+
+    Line 143: dictionary = DICT_4X4_50
+      → ArUco has many dictionaries (4x4, 5x5, 6x6, 7x7)
+      → 4x4 with 50 markers is the SMALLEST = FASTEST to detect
+      → Each marker is a 4×4 grid of black/white cells inside a black border
+      → 50 unique patterns available (we only need 1)
+
+    Lines 147-154: Detection parameters tuned for RPi:
+      adaptiveThreshWinSizeMin = 5    → smallest threshold window
+      adaptiveThreshWinSizeMax = 23   → largest threshold window
+      adaptiveThreshWinSizeStep = 5   → step between windows (5→10→15→20→23)
+        → Fewer steps = faster (default step is 2, we use 5)
+      minMarkerPerimeterRate = 0.03   → minimum marker size (3% of image)
+      maxMarkerPerimeterRate = 4.0    → maximum marker size
+      polygonalApproxAccuracyRate = 0.05  → corner detection tolerance
+      cornerRefinementMethod = NONE   → skip sub-pixel refinement
+        → Saves ~2ms per frame on RPi
+        → Pixel-level accuracy is sufficient for alignment
+
+  takeSnapshot() (line 158-176):
+    1. Detect marker in current frame
+    2. If found: store center, area, yaw as reference
+    3. RESET ALL 4 PID CONTROLLERS (line 168-171)
+       → Critical: prevents integral term from carrying over
+       → Old reference's accumulated error is irrelevant to new reference
+    4. Save 160×120 thumbnail for HUD overlay
+
+  detectAndAlign() (line 182-202):
+    This is the CORE function called every frame.
+
+    Line 183: detect(frame) → find the marker, get center + area
+    Line 184: if not detected OR no reference → return empty result
+
+    Lines 187-188: X/Y ERROR
+      errorX = currentCenter.x - referenceCenter.x
+      errorY = currentCenter.y - referenceCenter.y
+      → Simple pixel subtraction
+      → Positive errorX = marker moved right (drone drifted left)
+      → Positive errorY = marker moved down (drone drifted backward)
+
+    Line 191: Z ERROR
+      errorZ = currentArea / referenceArea
+      → If drone moves closer: marker appears larger → errorZ > 1
+      → If drone moves farther: marker appears smaller → errorZ < 1
+      → errorZ = 1.0 means altitude is same as reference
+
+    Lines 194-198: YAW ERROR
+      Compute current yaw from marker top-edge angle
+      errorYaw = currentYaw - referenceYaw
+      Normalize to [-180°, +180°] range
+
+  getVelocityCommand() (line 205-233):
+    Converts alignment errors to velocity commands using PID.
+
+    Lines 213-215: NORMALIZE ERRORS
+      normX = errorX / (frameWidth / 2)   → maps to [-1, +1] range
+      normY = errorY / (frameHeight / 2)  → maps to [-1, +1] range
+      zErr = errorZ - 1.0                  → 0 = no altitude error
+
+    Lines 218-229: FEED INTO PID CONTROLLERS
+      cmd.vy   = pidX_.compute(normX, dt)   → lateral movement
+      cmd.vx   = pidY_.compute(normY, dt)   → forward/back
+      cmd.vz   = pidZ_.compute(zErr, dt)    → altitude
+      cmd.vyaw = pidYaw_.compute(errorYaw, dt) → yaw rotation
+
+      AXIS MAPPING (camera-to-body frame):
+      ┌──────────────┬──────────────────────────────────────────────┐
+      │ Image X      │ Camera is facing DOWN, so image X maps to   │
+      │              │ drone's body-frame Y (lateral / left-right)  │
+      ├──────────────┼──────────────────────────────────────────────┤
+      │ Image Y      │ Image Y maps to drone's body-frame X        │
+      │              │ (forward/back)                               │
+      ├──────────────┼──────────────────────────────────────────────┤
+      │ Marker area  │ Inversely proportional to altitude           │
+      │              │ (bigger = closer = lower altitude)           │
+      ├──────────────┼──────────────────────────────────────────────┤
+      │ Marker angle │ Rotation of marker top edge = drone yaw     │
+      └──────────────┴──────────────────────────────────────────────┘
+
+  detect() (line 268-304):
+    PRIVATE method that does raw ArUco detection.
+
+    Line 272-275: Convert to grayscale (ArUco works on single channel)
+    Line 279-280: cv::aruco::detectMarkers()
+      → THE key function. Processes the entire image:
+        1. Adaptive thresholding to find square candidates
+        2. Contour extraction + polygonal approximation
+        3. Candidate filtering by size and shape
+        4. Bit extraction from each candidate
+        5. Dictionary lookup to identify valid markers
+      → Returns: vector of corner sets + vector of IDs
+
+    Lines 283-301: Find target marker by ID
+      → Loop through all detected markers
+      → When we find our target ID:
+        Center = average of 4 corners (TL + TR + BR + BL) / 4
+        Area = contourArea of the 4 corners (gives pixel area)
+
+  computeYaw() (line 309-314):
+    ArUco corners are ordered: TL(0), TR(1), BR(2), BL(3)
+    Top edge vector = TR - TL = (dx, dy)
+    Yaw = atan2(dy, dx) × 180/π → angle in degrees
+    If marker is upright: yaw ≈ 0°
+    If marker rotated 45° CW: yaw ≈ 45°
+
+
+─── LINES 262-265: PID CONTROLLER INSTANCES ────────────────────────────────────
+
+  These 4 lines define the default PID gains for each axis:
+
+  pidX_   {Kp=0.30, Ki=0.05, Kd=0.08, dead=0.05, min=-0.5, max=0.5, iMax=2.0}
+  pidY_   {Kp=0.30, Ki=0.05, Kd=0.08, dead=0.05, min=-0.5, max=0.5, iMax=2.0}
+  pidZ_   {Kp=0.50, Ki=0.03, Kd=0.10, dead=0.10, min=-0.3, max=0.3, iMax=1.0}
+  pidYaw_ {Kp=0.01, Ki=0.002,Kd=0.005,dead=3.0,  min=-0.5, max=0.5, iMax=50}
+
+  PARAMETER EXPLANATION:
+    Kp = 0.30 means: if marker is at the edge of frame (normX = 1.0),
+         P term alone would output 0.30 m/s
+    Ki = 0.05 means: integral accumulates slowly
+    Kd = 0.08 means: moderate damping on rate of change
+    dead = 0.05 means: if marker is within 5% of frame center, stop correcting
+    min/max = ±0.5 means: never command more than 0.5 m/s
+    iMax = 2.0 means: integral accumulator cant exceed ±2.0
+
+
+─── LINES 320-333: HELPER FUNCTION ─────────────────────────────────────────────
+
+  drawOrientedRect(): Draws a rotated rectangle on the HUD using
+  RotatedRect → 4 vertices → 4 line segments
+
+
+─── LINES 338-359: CLI ARGUMENT PARSING ────────────────────────────────────────
+
+  Config struct holds all configurable parameters:
+    --camera N        → camera device index (default 0)
+    --marker-id N     → which ArUco marker to track (default 0)
+    --marker-size F   → physical size in meters (default 0.15)
+    --height-interval → altitude between auto-snapshots (default 2.0m)
+    --width / --height → camera resolution (default 640×480)
+
+
+─── LINES 364-376: MAIN – STARTUP & BANNER ─────────────────────────────────────
+
+  Parse args, print system info to console.
+
+
+─── LINES 378-402: CAMERA + SHARED MEMORY SETUP ───────────────────────────────
+
+  Line 380: cam.open(cameraIdx, CAP_V4L2)
+    → V4L2 = Video4Linux2 (standard Linux camera API)
+    → Works with USB cameras, CSI cameras (via v4l2 driver), etc.
+
+  Lines 385-386: Set resolution to 640×480
+    → Lower resolution = faster processing
+    → 640×480 is the sweet spot for RPi (good accuracy, fast)
+
+  Line 389: shm_open("/drone_velocity_shm", O_CREAT | O_RDWR, 0666)
+    → Creates shared memory object in /dev/shm/
+    → O_CREAT: create if doesn't exist
+    → 0666: read/write permissions for all users
+
+  Line 394: ftruncate(shmFd, sizeof(VelocityCmd))
+    → Set shared memory size to exactly 17 bytes (4×float + 1×uint8)
+
+  Lines 395-397: mmap() maps shared memory into process address space
+    → After this, shmPtr behaves like a regular pointer
+    → Writing to shmPtr writes to shared memory (visible to other processes)
+
+
+─── LINES 417-661: MAIN LOOP ───────────────────────────────────────────────────
+
+  Each iteration:
+    1. Grab frame from camera
+    2. Compute dt (time since last frame) for PID
+    3. Detect ArUco marker + compute alignment error
+    4. Feed error into PID → get velocity commands
+    5. Write velocity to shared memory
+    6. Draw HUD overlay
+    7. Print console telemetry
+    8. Check keyboard input (SPACE = snapshot, ESC = exit)
+
+  Line 425-427: dt COMPUTATION
+    dt = time since last loop iteration (in seconds)
+    Clamped to [0.001, 0.5] to prevent:
+      → Division by zero (dt = 0)
+      → Huge integral jumps (dt = 5 seconds after a freeze)
+
+  Lines 441-449: FPS COUNTER
+    Count frames over 1+ seconds, compute average FPS
+    Separate from processing time (procMs = just detection + alignment)
+
+
+─── LINES 458-563: HUD (HEADS-UP DISPLAY) ─────────────────────────────────────
+
+  GREEN crosshair: frame center (where the marker SHOULD be)
+  GREEN rectangle: "TARGET" zone (40% of frame, centered)
+  RED dot: current marker center
+  RED rectangle: current marker position/size/rotation
+  YELLOW arrow: direction drone needs to move
+  TEXT overlay: X/Y/Z/Yaw guidance + numeric error values
+  PID breakdown: shows P, I, D contributions for X and Y axes
+  Thumbnail: reference snapshot in top-left corner
+
+
+─── LINES 664-674: CLEANUP ─────────────────────────────────────────────────────
+
+  Zero out shared memory (mark commands as invalid)
+  Unmap + close + unlink shared memory
+  Release camera
+  Destroy OpenCV windows
+
+
+================================================================================
+PART 3: PID CONTROLLER – HOW IT WORKS (THEORY)
+================================================================================
+
+WHAT IS PID?
+  PID = Proportional + Integral + Derivative
+  It's a feedback control algorithm that calculates an output based on
+  the difference between a desired setpoint and a measured value (error).
+
+  output(t) = Kp×e(t) + Ki×∫e(t)dt + Kd×de(t)/dt
+
+  In our case:
+    setpoint   = reference marker position (from snapshot)
+    measured   = current marker position
+    error      = measured - setpoint
+    output     = velocity command to correct the error
+
+THE THREE TERMS:
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ P (PROPORTIONAL)                                                   │
+  │ output = Kp × error                                                │
+  │                                                                    │
+  │ "React to where you ARE."                                          │
+  │                                                                    │
+  │ → Big error → big correction                                       │
+  │ → Small error → small correction                                   │
+  │ → Can't eliminate steady-state error alone                         │
+  │   (windy conditions: P fights wind but settles off-target)         │
+  │                                                                    │
+  │ Effect of increasing Kp:                                           │
+  │   Too low:  sluggish response, big steady-state error              │
+  │   Good:     snappy response, slight overshoot                      │
+  │   Too high: oscillation (drone swings back and forth)              │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ I (INTEGRAL)                                                       │
+  │ output = Ki × ∫error dt                                            │
+  │                                                                    │
+  │ "React to how long you've BEEN off."                               │
+  │                                                                    │
+  │ → Accumulates error over time                                      │
+  │ → Eliminates steady-state offset (the P term can't fix)            │
+  │ → Compensates for constant disturbances (e.g., consistent wind)    │
+  │                                                                    │
+  │ Effect of increasing Ki:                                           │
+  │   Too low:  slow to eliminate offset, may never fully center       │
+  │   Good:     steady-state error removed in 2-5 seconds              │
+  │   Too high: OVERSHOOT + oscillation (integral winds up)            │
+  │                                                                    │
+  │ ANTI-WINDUP: We clamp the integral to ±integralMax to prevent      │
+  │ massive overshoot when the drone finally reaches the target.       │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ D (DERIVATIVE)                                                     │
+  │ output = Kd × d(error)/dt                                          │
+  │                                                                    │
+  │ "React to how fast you're APPROACHING."                            │
+  │                                                                    │
+  │ → Reacts to RATE OF CHANGE of error                                │
+  │ → As drone approaches target (error decreasing), D term BRAKES     │
+  │ → Prevents overshoot by slowing down before reaching target        │
+  │ → We filter it with a low-pass (α=0.3) to suppress sensor noise   │
+  │                                                                    │
+  │ Effect of increasing Kd:                                           │
+  │   Too low:  overshoot when approaching target                      │
+  │   Good:     smooth approach, minimal overshoot                     │
+  │   Too high: sluggish (too much braking), sensitive to noise        │
+  └─────────────────────────────────────────────────────────────────────┘
+
+VISUAL COMPARISON:
+
+  P only:      ╭──────╮
+  error        │      ╰─────── settles with offset
+               │          ↑ steady-state error
+  ─────────────┴──────────────────────── time
+
+  P + I:       ╭──────╮
+  error        │      ╰──╮
+               │         ╰────── reaches zero (but may overshoot)
+  ─────────────┴──────────────────────── time
+
+  P + I + D:   ╭────╮
+  error        │    ╰─── reaches zero smoothly (minimal overshoot)
+               │
+  ─────────────┴──────────────────────── time
+
+
+================================================================================
+PART 4: STEP-BY-STEP PID TUNING TUTORIAL
+================================================================================
+
+PREPARATION:
+  1. Print an ArUco marker (4×4_50, ID 0) on A4 paper
+     → Generate at https://chev.me/arucogen/ or with OpenCV
+     → Select dictionary "4x4 (50)", marker ID 0, size ~15cm
+  2. Place marker on flat ground or table
+  3. Connect camera, verify it works:
+     $ v4l2-ctl --list-devices
+  4. Build and run:
+     $ cd "/home/adi/Open CV C++"
+     $ cmake . && make aruco_align
+     $ ./aruco_align --camera 0
+
+─── STEP 1: VERIFY DETECTION ──────────────────────────────────────────────────
+
+  Goal: Confirm marker is detected reliably before tuning PID.
+
+  1. Hold camera ~50cm above marker, pointing down
+  2. Check HUD: "Marker: YES" should appear in top-right
+  3. Red dot should appear at marker center
+  4. Move camera around: red dot should track smoothly
+  5. If marker is NOT detected:
+     → Check lighting (avoid glare/shadows on marker)
+     → Ensure marker is flat (not wrinkled/curved)
+     → Print marker larger if it's too small in frame
+     → Check --marker-id matches your printed marker
+
+─── STEP 2: TAKE A REFERENCE SNAPSHOT ─────────────────────────────────────────
+
+  1. Center the marker in the camera view
+  2. Press SPACE
+  3. Console should print: "[SNAPSHOT #1] Reference captured"
+  4. "REF SNAP" thumbnail should appear in top-left
+  5. Now move the camera – you should see:
+     → ErrorX/ErrorY values changing
+     → RED "CURRENT" rectangle shifting
+     → Directional guidance arrows updating
+
+─── STEP 3: TUNE Kp (PROPORTIONAL) FIRST ──────────────────────────────────────
+
+  IMPORTANT: Start with Ki=0 and Kd=0. Tune Kp alone first.
+
+  To change gains, edit these lines in droneAlignmentAruco.cpp:
+
+    PIDController pidX_   {Kp, Ki, Kd, deadZone, outMin, outMax, iMax};
+
+  Start with:
+    pidX_   {0.20, 0.0, 0.0, 0.05, -0.5, 0.5, 2.0}
+    pidY_   {0.20, 0.0, 0.0, 0.05, -0.5, 0.5, 2.0}
+
+  TEST PROCEDURE:
+    1. Take snapshot (SPACE)
+    2. Move camera 10cm to the right
+    3. Watch the velocity readout on HUD: "Vel: vx=... vy=..."
+    4. On a real drone: does it correct smoothly?
+
+  TUNING:
+    → If drone corrects too slowly → INCREASE Kp (try 0.30, 0.40, 0.50)
+    → If drone overshoots/oscillates → DECREASE Kp (try 0.15, 0.10)
+    → Sweet spot: drone moves briskly toward target with slight overshoot
+
+  DESKTOP TEST (no drone):
+    → Move marker by hand, watch velocity output
+    → Velocity should be proportional to displacement
+    → At half-frame displacement: velocity should be ~Kp×1.0 m/s
+
+─── STEP 4: TUNE Kd (DERIVATIVE) SECOND ──────────────────────────────────────
+
+  Once Kp gives a decent response, add Kd to dampen overshoot.
+
+  Start with:
+    pidX_   {0.30, 0.0, 0.05, 0.05, -0.5, 0.5, 2.0}
+    pidY_   {0.30, 0.0, 0.05, 0.05, -0.5, 0.5, 2.0}
+
+  TEST PROCEDURE:
+    1. Take snapshot
+    2. Move camera quickly, then stop
+    3. Watch PID-X line on HUD: D term should spike then settle
+    4. Move camera slowly toward center
+    5. D term should be negative (braking as error decreases)
+
+  TUNING:
+    → If still overshooting → INCREASE Kd (try 0.08, 0.10, 0.15)
+    → If response feels sluggish → DECREASE Kd (try 0.03, 0.02)
+    → If D term is noisy/jittery → Kd is too high for sensor quality
+
+─── STEP 5: TUNE Ki (INTEGRAL) LAST ──────────────────────────────────────────
+
+  Ki eliminates steady-state error. Only add it AFTER Kp and Kd are good.
+
+  Start with:
+    pidX_   {0.30, 0.02, 0.08, 0.05, -0.5, 0.5, 2.0}
+    pidY_   {0.30, 0.02, 0.08, 0.05, -0.5, 0.5, 2.0}
+
+  TEST PROCEDURE:
+    1. Take snapshot
+    2. Apply a constant offset (e.g., wind pushing drone)
+       Desktop: hold marker 5cm off-center for 10 seconds
+    3. Watch PID-X line: I term should gradually increase
+    4. Velocity should slowly increase even though error is constant
+    5. This is the integral "accumulating" the error
+
+  TUNING:
+    → If drone doesn't eliminate offset after 5+ seconds → INCREASE Ki
+    → If drone oscillates with increasing amplitude → DECREASE Ki
+    → If drone overshoots then comes back → DECREASE Ki AND integralMax
+    → RULE: Ki should be 5-10× smaller than Kp
+
+─── STEP 6: TUNE Z AND YAW ───────────────────────────────────────────────────
+
+  Same process for Z (altitude) and Yaw:
+
+  Z axis (pidZ_):
+    → Error is area ratio, not pixels
+    → Dead zone of 0.10 means ±10% altitude change is tolerated
+    → Lower max velocity (±0.3 m/s) for safety
+
+  Yaw axis (pidYaw_):
+    → Error is in degrees, not normalized
+    → Dead zone of 3.0° means small rotations are ignored
+    → Kp is much smaller (0.01) because input is in degrees (large numbers)
+    → integralMax is large (50) because degree-seconds accumulate fast
+
+─── STEP 7: FINE-TUNE DEAD ZONES ──────────────────────────────────────────────
+
+  Dead zone = minimum error to trigger a correction.
+
+  Current defaults:
+    X/Y: 0.05 (5% of half-frame = ~16px at 640px)
+    Z:   0.10 (10% area change)
+    Yaw: 3.0° 
+
+  TUNING:
+    → Too small: drone jitters in "aligned" state (sensor noise triggers moves)
+    → Too large: drone stops too far from target
+    → Adjust based on your camera noise level:
+      Cheap camera → larger dead zone (0.08)
+      Good camera  → smaller dead zone (0.03)
+
+
+================================================================================
+PART 5: DEBUGGING GUIDE & COMMON ISSUES
+================================================================================
+
+─── ISSUE 1: MARKER NOT DETECTED ──────────────────────────────────────────────
+
+  HUD shows "Marker: NO"
+
+  CHECKS:
+    □ Lighting: avoid direct glare on marker surface
+    □ Print quality: marker must have sharp black/white contrast
+    □ Distance: marker should be >3% of image perimeter (minMarkerPerimeterRate)
+    □ Marker ID: verify --marker-id matches your printed marker
+    □ Camera focus: image must be sharp enough to resolve the 4×4 grid
+    □ Orientation: ArUco works at any rotation, but very oblique angles fail
+
+  DIAGNOSTIC: Add this temporary code after detectMarkers():
+    std::cout << "Detected " << ids.size() << " markers: ";
+    for (auto id : ids) std::cout << id << " ";
+    std::cout << "\n";
+
+─── ISSUE 2: MARKER DETECTED BUT ERRORS ARE WRONG ────────────────────────────
+
+  HUD shows detection but error values don't match visual displacement.
+
+  CHECKS:
+    □ Did you take a snapshot? (need to press SPACE first)
+    □ Reference snapshot is stale: re-take after camera/lighting changes
+    □ Camera resolution mismatch: verify --width/--height match actual
+    □ Marker ID confusion: if multiple markers visible, wrong one may be tracked
+
+─── ISSUE 3: VELOCITY OUTPUT IS ZERO EVEN WITH ERROR ─────────────────────────
+
+  Error is shown but Vel line shows all zeros.
+
+  CHECKS:
+    □ Error is within dead zone: check if |error| < deadZone
+    □ PID gains are zero: verify Kp/Ki/Kd are non-zero
+    □ cmd.valid is 0: check if hasReference() returns true
+    □ dt is out of range: add print to verify dt value
+
+─── ISSUE 4: DRONE OSCILLATES (SWINGS BACK AND FORTH) ────────────────────────
+
+  The drone overshoots, swings past target, then swings back.
+
+  FIXES (try in order):
+    1. DECREASE Kp by 30%
+    2. INCREASE Kd by 50%
+    3. DECREASE Ki by 50% (if using integral)
+    4. DECREASE integralMax
+    5. INCREASE dead zone slightly
+
+─── ISSUE 5: DRONE DRIFTS / NEVER REACHES TARGET ─────────────────────────────
+
+  Drone gets close but stops with a constant offset.
+
+  FIXES:
+    1. INCREASE Ki (steady-state error = I term not compensating enough)
+    2. DECREASE dead zone (drone might be stopping in dead zone)
+    3. Check for wind: integral should compensate, increase iMax if needed
+
+─── ISSUE 6: SHARED MEMORY NOT WORKING ───────────────────────────────────────
+
+  MAVLink process can't read velocity commands.
+
+  CHECKS:
+    $ ls -la /dev/shm/drone_velocity_shm
+    → File should exist and be 17 bytes (or sizeof(VelocityCmd))
+    → Permissions should be 666 (rw-rw-rw-)
+
+    $ xxd /dev/shm/drone_velocity_shm | head
+    → Should show non-zero bytes when drone is correcting
+
+  CODE FIX: Reader process must use the SAME struct layout:
+    struct VelocityCmd {
+        float vx, vy, vz, vyaw;
+        uint8_t valid;
+    };
+
+─── ISSUE 7: LOW FPS ON RPI ───────────────────────────────────────────────────
+
+  Expected: 15-30 FPS on RPi 4. If lower:
+
+  FIXES:
+    1. Ensure resolution is 640×480 (not higher)
+    2. Use CAP_V4L2 backend (not default)
+    3. Disable HUD: comment out all putText/drawing calls to measure raw speed
+    4. Use DICT_4X4_50 (not larger dictionaries)
+    5. Verify CORNER_REFINE_NONE is set
+    6. Check CPU throttling: $ vcgencmd measure_temp
+       → Keep below 80°C (add heatsink/fan)
+    7. Compile with -O2: set CMAKE_BUILD_TYPE=Release
+
+─── ISSUE 8: PID "INTEGRAL WINDUP" ───────────────────────────────────────────
+
+  Symptom: After marker was lost for a while and reappears, drone
+  makes a massive correction then oscillates wildly.
+
+  Cause: Integral term accumulated during lost frames.
+
+  Already handled: Our dead zone resets integral. But if marker was
+  detected but far off, integral can still accumulate.
+
+  Additional fix: reduce integralMax (iMax parameter).
+
+
+================================================================================
+PART 6: DEPLOYMENT WORKFLOW (RPi + Pixhawk)
+================================================================================
+
+─── HARDWARE SETUP ────────────────────────────────────────────────────────────
+
+  RPi 4 → USB Camera (pointing DOWN) → droneAlignmentAruco.cpp
+       → UART/USB → Pixhawk (via MAVLink from separate process)
+
+  Wiring:
+    RPi UART TX → Pixhawk TELEM2 RX
+    RPi UART RX → Pixhawk TELEM2 TX
+    RPi GND     → Pixhawk GND
+
+─── SOFTWARE FLOW ─────────────────────────────────────────────────────────────
+
+  Process 1: aruco_align
+    → Runs the vision algorithm
+    → Writes VelocityCmd to /dev/shm/drone_velocity_shm
+
+  Process 2: mavlink_bridge (you write this)
+    → Reads VelocityCmd from shared memory
+    → If valid == 1: send SET_POSITION_TARGET_LOCAL_NED
+      with velocity fields to Pixhawk via MAVLink
+    → If valid == 0: send zero velocity (hover)
+
+─── DEPLOYMENT STEPS ──────────────────────────────────────────────────────────
+
+  1. Cross-compile or build on RPi:
+     $ cmake . -DCMAKE_BUILD_TYPE=Release
+     $ make aruco_align
+
+  2. Print ArUco marker (15cm on A4) and place on landing target
+
+  3. Mount camera facing down on drone
+
+  4. SSH into RPi, run aruco_align (headless mode):
+     $ ./aruco_align --camera 0 --marker-id 0 2>&1 | tee align.log
+     (On RPi without display, the HUD window will still try to open.
+      To run headless, set environment: export DISPLAY=:0 or modify
+      the code to skip imshow/namedWindow)
+
+  5. In a second terminal, start your MAVLink bridge
+
+  6. Arm + takeoff the drone (via RC or GCS)
+
+  7. Once at hover altitude, trigger SPACE for initial snapshot
+     (or implement auto-snapshot via MAVLink altitude callback)
+
+  8. The drone will now actively correct its position
+
+─── SAFETY CHECKLIST ──────────────────────────────────────────────────────────
+
+  □ Test PID gains on the bench (camera + marker + HUD) first
+  □ Set conservative velocity limits: max ±0.3 m/s for first flights
+  □ Implement a kill switch: if marker lost for >2 seconds → hover
+  □ Test in a net/cage for first autonomous flights
+  □ Always have RC override available
+  □ Monitor CPU temperature on RPi during flight
+
+================================================================================
+END OF DOCUMENTATION
+================================================================================
