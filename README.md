@@ -69,3 +69,14 @@
 | --- | --- |
 | ![Drone](DOC_P/Drone_Full.png) | ![Base](DOC_P/Base_Full.png) |
 | ![Drone1](DOC_P/Drone1.jpeg) | ![Base1](DOC_P/base1.jpeg) |
+
+## OpenCV UAV Alignment
+
+The OpenCV module in `Software_stack/` uses a camera and a reference image
+to estimate how far the UAV has drifted from its target position. It uses
+AKAZE features and geometric checks to validate reference snapshots, then
+matches ORB features in live frames to estimate image offset and provide
+real-time alignment guidance.
+
+See the [OpenCV UAV module README](./Software_stack/README.md) for
+requirements, build instructions, and tuning guidance.
