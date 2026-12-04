@@ -1,0 +1,3 @@
+/home/adi/Open CV C++/build/CMakeFiles/app.dir
+/home/adi/Open CV C++/build/CMakeFiles/edit_cache.dir
+/home/adi/Open CV C++/build/CMakeFiles/rebuild_cache.dir
